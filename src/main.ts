@@ -45,6 +45,11 @@ async function initApp() {
   registerWorkspaceSearcher({
     async findAssetInWorkspaces(assetId: string) {
       try {
+        // Signed out: no account scope, so no workspaces to search.
+        const { getBarrelBackendApp } = await import('./services/storage.js');
+        if (!getBarrelBackendApp().getActiveAccount()) {
+          return null;
+        }
         const workspacesMap = await getWorkspacesMap();
 
         // Search each workspace for the asset

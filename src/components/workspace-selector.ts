@@ -1,16 +1,7 @@
 import { LitElement, html } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
-import { initializeYDoc, getWorkspacesMap, createWorkspace, deleteWorkspace } from '../services/storage.js';
-import { enableWebRTC } from '../services/storage.js';
-
-function reconnectWebRTC(workspaceKey: string) {
-  if (workspaceKey) return;
-  try {
-    enableWebRTC(workspaceKey);
-  } catch (error) {
-    console.error('Failed to enable WebRTC:', error);
-  }
-}
+import { initializeYDoc, getWorkspacesMap, createWorkspace, deleteWorkspace, getActiveAccount, subscribeToAccountChanges } from '../services/storage.js';
+import type { AccountInfo } from '../services/storage.js';
 
 @customElement('workspace-selector')
 export class WorkspaceSelector extends LitElement {
@@ -25,16 +16,39 @@ export class WorkspaceSelector extends LitElement {
   @state()
   declare workspaces: Array<{ key: string; name: string }>;
 
+  @state()
+  declare activeAccount: AccountInfo | null;
+
+  private unsubscribeAccounts: (() => void) | null = null;
+
   constructor() {
     super();
     this.workspaceName = '';
     this.workspaces = [];
+    this.activeAccount = null;
   }
 
   async connectedCallback() {
     super.connectedCallback();
     await initializeYDoc();
-    await this.loadWorkspaces();
+    this.activeAccount = getActiveAccount();
+    this.unsubscribeAccounts = subscribeToAccountChanges(async (account) => {
+      this.activeAccount = account;
+      if (account) {
+        await this.loadWorkspaces();
+      } else {
+        this.workspaces = [];
+      }
+    });
+    if (this.activeAccount) {
+      await this.loadWorkspaces();
+    }
+  }
+
+  disconnectedCallback(): void {
+    this.unsubscribeAccounts?.();
+    this.unsubscribeAccounts = null;
+    super.disconnectedCallback();
   }
 
   private async loadWorkspaces() {
@@ -64,7 +78,6 @@ export class WorkspaceSelector extends LitElement {
   private handleLoad(workspaceKey: string) {
     const workspace = this.workspaces.find(w => w.key === workspaceKey);
     if (workspace) {
-      reconnectWebRTC(workspace.key);
       this.dispatchEvent(new CustomEvent('select-workspace', {
         detail: workspace.key,
         bubbles: true,
@@ -84,8 +97,16 @@ export class WorkspaceSelector extends LitElement {
     return html`
       <div class="content">
         <h1>Stuffer</h1>
+        <div class="tool-bar">
+          <button @click=${() => this.dispatchEvent(new CustomEvent('navigate', { detail: { screen: 'account-settings' }, bubbles: true, composed: true }))}>Account Settings</button>
+        </div>
 
-        <h2>Create New Workspace</h2>
+        ${this.activeAccount ? html`
+          <div class="info" style="margin-bottom: 1rem;">
+            Account: <strong>${this.activeAccount.name}</strong>
+          </div>
+
+          <h2>Create New Workspace</h2>
         <form @submit=${(e: Event) => { e.preventDefault(); this.handleCreate(); }}>
         <div class="tool-bar">  
         <input
@@ -117,6 +138,12 @@ export class WorkspaceSelector extends LitElement {
             <div class="empty-message">No workspaces yet. Create one above to get started.</div>
           `}
         </div>
+        ` : html`
+          <div class="empty-message">
+            Signed out. Workspaces are scoped per local account —
+            open Account Settings to create or switch to an account.
+          </div>
+        `}
       </div>
     `;
   }

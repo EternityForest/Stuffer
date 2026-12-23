@@ -2,9 +2,7 @@ import { LitElement, html } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import {
   getWorkspaceSyncedMetadata,
-  getWebRTCStatus,
-  enableWebRTC,
-  disconnectWebRTC,
+  getDocumentContainer,
   exportWorkspaceState,
   importWorkspaceState,
   downloadWorkspaceFile,
@@ -15,16 +13,9 @@ import {
   setDefaultCategory,
   getID12Disambiguator,
   setID12Disambiguator,
-  addWorkspaceSyncKey,
-  removeWorkspaceSyncKey,
-  updateWorkspaceSyncPeerId
 } from "../services/storage.js";
-import {
-  getWorkspaceLocalSettings,
-  getSyncKeys,
-} from "../services/local-settings.js";
+import type { DocumentContainer } from "../barrel-yjs-backend/index.js";
 import { isValidID12Disambiguator } from "../utils/id12.js";
-import jsQR from "jsqr";
 
 @customElement("workspace-settings")
 export class WorkspaceSettings extends LitElement {
@@ -37,30 +28,6 @@ export class WorkspaceSettings extends LitElement {
 
   @state()
   declare workspaceName: string;
-
-  @state()
-  declare syncToPeer: string;
-
-  @state()
-  declare syncKeys: string[];
-
-  @state()
-  declare editingsyncToPeer: boolean;
-
-  @state()
-  declare newsyncToPeer: string;
-
-  @state()
-  declare connected: boolean;
-
-  @state()
-  declare peerCount: number;
-
-  @state()
-  declare status: "connected" | "disconnected" | "connecting";
-
-  @state()
-  declare signalingServer: string;
 
   @state()
   declare error: string | null;
@@ -87,32 +54,12 @@ export class WorkspaceSettings extends LitElement {
   declare id12Saved: boolean;
 
   @state()
-  declare showScanSync: boolean;
-
-  @state()
-  declare isScanningForSync: boolean;
-
-  @state()
-  declare newSyncKeyInput: string;
-
-  private statusInterval: number | null = null;
-  private boundScanSyncEvent: EventListener | null = null;
-  private videoElement: HTMLVideoElement | null = null;
-  private canvasElement: HTMLCanvasElement | null = null;
-  private scanningAnimation: number | null = null;
+  declare docContainer: DocumentContainer | null;
 
   constructor() {
     super();
     this.workspaceKey = "";
     this.workspaceName = "";
-    this.syncToPeer = "";
-    this.syncKeys = [];
-    this.editingsyncToPeer = false;
-    this.newsyncToPeer = "";
-    this.connected = false;
-    this.peerCount = 0;
-    this.status = "disconnected";
-    this.signalingServer = "WebTorrent trackers";
     this.error = null;
     this.importSuccess = null;
     this.categories = [];
@@ -121,9 +68,7 @@ export class WorkspaceSettings extends LitElement {
     this.defaultCategory = "all";
     this.id12Disambiguator = "";
     this.id12Saved = false;
-    this.showScanSync = false;
-    this.isScanningForSync = false;
-    this.newSyncKeyInput = "";
+    this.docContainer = null;
   }
 
   async connectedCallback() {
@@ -132,125 +77,16 @@ export class WorkspaceSettings extends LitElement {
     await this.loadCategories();
     await this.loadDefaultCategory();
     await this.loadID12Disambiguator();
-    this.startStatusPolling();
-
-    // Listen for scanned sync peer ID
-    this.boundScanSyncEvent = this.handleScanSyncEvent.bind(
-      this,
-    ) as EventListener;
-    globalThis.addEventListener("globalTagScan", this.boundScanSyncEvent);
-  }
-
-  disconnectedCallback() {
-    super.disconnectedCallback();
-    if (this.statusInterval) {
-      clearInterval(this.statusInterval);
-    }
-    if (this.boundScanSyncEvent) {
-      globalThis.removeEventListener("globalTagScan", this.boundScanSyncEvent);
-    }
-    this.stopScanningForSync();
-  }
-
-  private handleScanSyncEvent(event: Event) {
-    const customEvent = event as CustomEvent<{ qrData: string }>;
-    const scannedData = customEvent.detail.qrData;
-
-    // If this is an NFC tag, it will have "nfc-id://" prefix, use raw data
-    // Otherwise it's a QR code with the peer ID
-    const peerId = scannedData.replace("nfc-id://", "");
-
-    this.newsyncToPeer = peerId;
-    this.showScanSync = false;
-  }
-
-  private startScanForSync() {
-    this.isScanningForSync = true;
-  }
-
-  private stopScanningForSync() {
-    if (this.videoElement && this.videoElement.srcObject) {
-      const tracks = (this.videoElement.srcObject as MediaStream).getTracks();
-      tracks.forEach((track) => track.stop());
-      this.videoElement.srcObject = null;
-    }
-
-    if (this.scanningAnimation) {
-      cancelAnimationFrame(this.scanningAnimation);
-      this.scanningAnimation = null;
-    }
-
-    this.isScanningForSync = false;
-  }
-
-  private async beginScanForSync() {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "environment" },
-      });
-
-      this.videoElement = this.querySelector(
-        "#sync-camera-video",
-      ) as HTMLVideoElement;
-      this.canvasElement = this.querySelector(
-        "#sync-scan-canvas",
-      ) as HTMLCanvasElement;
-
-      if (this.videoElement) {
-        this.videoElement.srcObject = stream;
-
-        const playPromise = this.videoElement.play();
-        if (playPromise !== undefined) {
-          playPromise
-            .then(() => {
-              this.scanForSyncQR();
-            })
-            .catch((error) => {
-              console.error("Error playing video:", error);
-            });
-        } else {
-          this.scanForSyncQR();
-        }
+    if (this.workspaceKey) {
+      try {
+        this.docContainer = await getDocumentContainer(this.workspaceKey);
+      } catch (error) {
+        console.error("Failed to open document container:", error);
+        this.error = "Failed to load document settings";
       }
-    } catch (error) {
-      console.error("Error accessing camera:", error);
-      this.stopScanningForSync();
     }
   }
 
-  private scanForSyncQR() {
-    if (!this.isScanningForSync || !this.videoElement || !this.canvasElement)
-      return;
-
-    const ctx = this.canvasElement.getContext("2d");
-    if (!ctx) return;
-
-    this.canvasElement.width = this.videoElement.videoWidth;
-    this.canvasElement.height = this.videoElement.videoHeight;
-
-    ctx.drawImage(this.videoElement, 0, 0);
-
-    const imageData = ctx.getImageData(
-      0,
-      0,
-      this.canvasElement.width,
-      this.canvasElement.height,
-    );
-    const code = jsQR(imageData.data, imageData.width, imageData.height);
-
-    if (code) {
-      this.syncToPeer = code.data;
-      updateWorkspaceSyncPeerId(this.workspaceKey, code.data).then(() => {
-        this.requestUpdate();
-      });
-
-      this.stopScanningForSync();
-    } else {
-      this.scanningAnimation = requestAnimationFrame(() =>
-        this.scanForSyncQR(),
-      );
-    }
-  }
 
   private async loadWorkspaceData() {
     if (!this.workspaceKey) return;
@@ -259,12 +95,6 @@ export class WorkspaceSettings extends LitElement {
       const workspace = await getWorkspaceSyncedMetadata(this.workspaceKey);
       if (workspace) {
         this.workspaceName = (workspace as any).get("name") as string;
-        // Get sync keys from local settings
-        this.syncKeys = getSyncKeys(this.workspaceKey);
-        // Legacy: also get old syncPeerId for backward compatibility
-        this.syncToPeer =
-          getWorkspaceLocalSettings(this.workspaceKey).syncPeerId || "";
-        this.newsyncToPeer = this.syncToPeer;
       }
     } catch (error) {
       console.error("Failed to load workspace data:", error);
@@ -330,112 +160,6 @@ export class WorkspaceSettings extends LitElement {
     } catch (error) {
       console.error("Failed to save ID12 Disambiguator:", error);
       this.error = "Failed to save ID12 Disambiguator";
-    }
-  }
-
-  private startStatusPolling() {
-    this.updateStatus();
-    this.statusInterval = window.setInterval(() => {
-      this.updateStatus();
-    }, 2000);
-  }
-
-  private updateStatus() {
-    if (!this.workspaceKey) return;
-
-    try {
-      const status = getWebRTCStatus(this.workspaceKey);
-      this.connected = status.connected;
-      this.peerCount = status.peers;
-      this.status = status.connected ? "connected" : "disconnected";
-      this.signalingServer = status.signalingServer;
-    } catch (error) {
-      console.error("Failed to update WebRTC status:", error);
-    }
-  }
-
-  // Create a new random sync key
-  private async createNewSyncKey() {
-    try {
-      await addWorkspaceSyncKey(this.workspaceKey);
-      await this.loadWorkspaceData();
-      this.updateStatus();
-      this.requestUpdate();
-    } catch (error) {
-      console.error("Failed to create new sync key:", error);
-      this.error = "Failed to create new sync key";
-    }
-  }
-
-  // Remove a sync key
-  private async removeSyncKey(syncKey: string) {
-    if (!confirm("Are you sure you want to remove this sync key?")) {
-      return;
-    }
-
-    try {
-      await removeWorkspaceSyncKey(this.workspaceKey, syncKey);
-      await this.loadWorkspaceData();
-      this.updateStatus();
-      this.requestUpdate();
-    } catch (error) {
-      console.error("Failed to remove sync key:", error);
-      this.error = "Failed to remove sync key";
-    }
-  }
-
-  // Add an existing sync key
-  private async addExistingSyncKey() {
-    const key = this.newSyncKeyInput.trim();
-    if (!key) {
-      this.error = "Please enter a sync key";
-      return;
-    }
-
-    if (this.syncKeys.includes(key)) {
-      this.error = "This sync key is already added";
-      return;
-    }
-
-    try {
-      await addWorkspaceSyncKey(this.workspaceKey, key);
-      this.newSyncKeyInput = "";
-      await this.loadWorkspaceData();
-      this.updateStatus();
-      this.requestUpdate();
-      this.error = null;
-    } catch (error) {
-      console.error("Failed to add sync key:", error);
-      this.error = "Failed to add sync key";
-    }
-  }
-
-  private disconnect() {
-    if (!this.workspaceKey) return;
-
-    try {
-      disconnectWebRTC(this.workspaceKey);
-      this.updateStatus();
-    } catch (error) {
-      console.error("Failed to disconnect WebRTC:", error);
-      this.error = "Failed to disconnect";
-    }
-  }
-
-  private async reconnect() {
-    if (!this.workspaceKey) return;
-
-    if (this.syncKeys.length === 0) {
-      this.error = "Cannot reconnect: No sync keys configured";
-      return;
-    }
-
-    try {
-      await enableWebRTC(this.workspaceKey);
-      setTimeout(() => this.updateStatus(), 500);
-    } catch (error) {
-      console.error("Failed to reconnect:", error);
-      this.error = "Failed to reconnect";
     }
   }
 
@@ -556,13 +280,6 @@ export class WorkspaceSettings extends LitElement {
   }
 
   render() {
-    const statusText =
-      this.status === "connected"
-        ? "Connected"
-        : this.status === "connecting"
-          ? "Connecting"
-          : "Disconnected";
-
     return html`
       <div class="header">
         <h2>Settings</h2>
@@ -618,111 +335,13 @@ export class WorkspaceSettings extends LitElement {
           </div>
         </div>
 
-        <div class="section">
-          <h3>Sync Configuration</h3>
-
-          <div class="form-group">
-            <label>Sync Keys (P2PT)</label>
-            <div class="info">
-              Share these keys with peers to sync. Anyone with a key can join.
-              Do not sync different unrelated workspaces, start with an empty
-              workspace on each new device.
-            </div>
-
-            ${this.syncKeys.length > 0
-              ? html`
-                  <div class="sync-keys-list">
-                    ${this.syncKeys.map(
-                      (key) => html`
-                        <div class="sync-key-item">
-                          <input
-                            type="text"
-                            class="readonly"
-                            .value=${key}
-                            readonly
-                            style="font-family: monospace; font-size: 0.85rem;"
-                          />
-                          <button
-                            class="danger"
-                            @click=${() => this.removeSyncKey(key)}
-                            title="Remove sync key"
-                          >
-                            Remove
-                          </button>
-                        </div>
-                      `,
-                    )}
-                  </div>
-                `
-              : html`
-                  <div class="info" style="padding: 0.5rem;">
-                    No sync keys configured. Create one to start syncing.
-                  </div>
-                `}
-
-            <button
-              @click=${() => this.createNewSyncKey()}
-              style="margin-top: 0.5rem; width: 100%;"
-            >
-              + Create New Random Sync Key
-            </button>
-
-            <div style="margin-top: 1rem; display: flex; gap: 0.5rem;">
-              <input
-                type="text"
-                .value=${this.newSyncKeyInput}
-                @input=${(e: Event) => {
-                  this.newSyncKeyInput = (e.target as HTMLInputElement).value;
-                }}
-                placeholder="Enter existing sync key"
-                style="flex: 1; font-family: monospace; font-size: 0.85rem;"
-              />
-              <button
-                @click=${() => this.addExistingSyncKey()}
-                style="white-space: nowrap;"
-              >
-                Add
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div class="section">
-          <h3>Connection Status</h3>
-          <div class="status-display">
-            <div class="status-line">
-              <span class="status-label">Status:</span>
-              <span class="status-indicator">
-                <span class="status-dot ${this.status}"></span>
-                <span class="status-value">${statusText}</span>
-              </span>
-            </div>
-            <div class="status-line">
-              <span class="status-label">Connected Peers:</span>
-              <span class="status-value">${this.peerCount}</span>
-            </div>
-            <div class="status-line">
-              <span class="status-label">Signaling Server:</span>
-              <span
-                class="status-value"
-                style="font-family: monospace; font-size: 0.85rem;"
-                >${this.signalingServer}</span
-              >
-            </div>
-          </div>
-
-          <div class="button-group">
-            ${this.connected
-              ? html`
-                  <button class="danger" @click=${() => this.disconnect()}>
-                    Disconnect
-                  </button>
-                `
-              : html`
-                  <button @click=${() => this.reconnect()}>Reconnect</button>
-                `}
-          </div>
-        </div>
+        ${this.docContainer
+          ? html`
+              <barrel-document-settings
+                .container=${this.docContainer}
+              ></barrel-document-settings>
+            `
+          : html`<div class="info">Loading document settings...</div>`}
 
         <div class="section">
           <h3>Categories</h3>

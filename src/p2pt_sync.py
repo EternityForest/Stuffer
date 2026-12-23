@@ -41,11 +41,9 @@ MSG_STATE_UPDATE = 0x04
 MSG_DOC_UPDATE = 0x05
 MSG_AWARENESS_UPDATE = 0x06
 
-# Default WebTorrent tracker URLs
-DEFAULT_TRACKERS = [
-    "wss://tracker.openwebtorrent.com",
-    "wss://tracker.webtorrent.dev:443"
-]
+# NOTE: no tracker/discovery server URLs are bundled here. Discovery
+# only ever uses servers the caller supplies explicitly; an empty
+# list disables discovery entirely.
 
 # Validation timeout in milliseconds
 PEER_VALIDATION_TIMEOUT = 60000
@@ -191,7 +189,7 @@ class TrackerManager:
             peer_id: Our peer ID (generated if not provided)
             on_status_change: Callback for status changes
         """
-        self.tracker_urls = tracker_urls or DEFAULT_TRACKERS
+        self.tracker_urls = list(tracker_urls) if tracker_urls else []
         self.peer_id = peer_id or secrets.token_hex(20)
         self.on_status_change = on_status_change
 
@@ -469,7 +467,7 @@ class P2PTSyncProvider:
             on_status_change: Optional callback for status changes.
         """
         self.ydoc = ydoc
-        self.tracker_urls = tracker_urls or DEFAULT_TRACKERS
+        self.tracker_urls = list(tracker_urls) if tracker_urls else []
         self.on_status_change = on_status_change
 
         # Create TrackerManager

@@ -1,5 +1,9 @@
 import { LitElement, html, css } from "lit";
 import { customElement, state } from "lit/decorators.js";
+import {
+  ACCOUNT_CHANGED_EVENT,
+  getBarrelBackendApp,
+} from "../services/storage.js";
 
 const appStyles = css`
   .app-header {
@@ -27,7 +31,8 @@ type Screen =
   | "workspace-settings"
   | "layout-browser"
   | "qr-sheet-creator"
-  | "qr-scanner";
+  | "qr-scanner"
+  | "account-settings";
 
 @customElement("app-shell")
 export class AppShell extends LitElement {
@@ -57,6 +62,32 @@ export class AppShell extends LitElement {
     this.navigateContext = null;
   }
 
+  connectedCallback(): void {
+    super.connectedCallback();
+    window.addEventListener(
+      ACCOUNT_CHANGED_EVENT,
+      this.onAccountChanged as EventListener,
+    );
+  }
+
+  disconnectedCallback(): void {
+    window.removeEventListener(
+      ACCOUNT_CHANGED_EVENT,
+      this.onAccountChanged as EventListener,
+    );
+    super.disconnectedCallback();
+  }
+
+  private onAccountChanged = (): void => {
+    // Accounts scope documents and settings: any account change
+    // (sign-out, switch, delete, create-while-signed-out) resets
+    // navigation to the workspace selector with no stale context.
+    this.currentWorkspace = null;
+    this.selectedObject = null;
+    this.navigateContext = null;
+    this.currentScreen = "workspace-selector";
+  };
+
   navigateTo(
     screen: Screen,
     context?: {
@@ -85,6 +116,7 @@ export class AppShell extends LitElement {
       case "workspace-selector":
         return html`<workspace-selector
           @select-workspace=${this.onSelectWorkspace}
+          @navigate=${this.onNavigate}
         ></workspace-selector>`;
       case "workspace-browser":
         return html`<workspace-browser
@@ -137,6 +169,11 @@ export class AppShell extends LitElement {
         return html`<qr-sheet-creator
           @navigate=${this.onNavigate}
         ></qr-sheet-creator>`;
+      case "account-settings":
+        return html`<barrel-account-home
+          .app=${getBarrelBackendApp()}
+          @navigate=${this.onNavigate}
+        ></barrel-account-home>`;
       case "qr-scanner":
         return html`<qr-scanner
           .workspaceKey=${this.currentWorkspace}

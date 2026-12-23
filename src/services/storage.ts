@@ -1,140 +1,147 @@
 import * as Y from "yjs";
-import { IndexeddbPersistence } from "y-indexeddb";
 import { generateItemId } from "./uuid.js";
 import {
   generateID12Disambiguator,
   isValidID12Disambiguator,
 } from "../utils/id12.js";
+import { getSyncKeys } from "./local-settings.js";
 import {
-  getSyncKeys,
-  addSyncKey,
-  removeSyncKey,
-} from "./local-settings.js";
-import { P2PTSyncProvider, generateSyncKey, DEFAULT_TRACKERS } from "./p2pt-sync.js";
+  BarrelBackendApp,
+  DropboxFileStorageProvider,
+  IndexedDbBackend,
+  WebTorrentBackend,
+  generateSyncKey,
+  getWebRTCRetryDelay as frameworkRetryDelay,
+} from "../barrel-yjs-backend/index.js";
+import type {
+  AccountInfo,
+  DocumentContainer,
+} from "../barrel-yjs-backend/index.js";
+export type { AccountInfo } from "../barrel-yjs-backend/index.js";
 import convert from "convert";
 
-interface WorkspaceMetadata {
-  name: string;
-  createdAt: string;
-  syncRoomKey: string;
-}
+/**
+ * Dispatched on `window` whenever the active local account
+ * changes, signs out, or is created. Detail: { account, previous }.
+ * The app shell listens for this to reset navigation.
+ */
+export const ACCOUNT_CHANGED_EVENT = "stuffer-account-changed";
 
-// Workspace registry (persisted to localStorage)
-const workspaceRegistry = new Map<string, WorkspaceMetadata>();
-const workspaceDocs = new Map<string, Y.Doc>();
-const workspacePersistence = new Map<string, IndexeddbPersistence>();
-let initPromise: Promise<void> | null = null;
-
-
-// Registry key for localStorage
-const REGISTRY_KEY = "stuffer:workspace-registry";
-
-// Registry persistence helpers
-function loadWorkspaceRegistry(): Map<string, WorkspaceMetadata> {
+function dispatchAccountChanged(
+  account: AccountInfo | null,
+  previous: AccountInfo | null,
+): void {
   try {
-    const stored = localStorage.getItem(REGISTRY_KEY);
-    if (!stored) return new Map();
-    const data = JSON.parse(stored);
-    return new Map(Object.entries(data)) as Map<string, WorkspaceMetadata>;
-  } catch (error) {
-    console.error("Failed to load workspace registry:", error);
-    return new Map();
+    window.dispatchEvent(
+      new CustomEvent(ACCOUNT_CHANGED_EVENT, {
+        detail: { account, previous },
+      }),
+    );
+  } catch {
+    // headless/test environment without window
   }
 }
 
-function saveWorkspaceRegistry(): void {
-  try {
-    const data = Object.fromEntries(workspaceRegistry);
-    localStorage.setItem(REGISTRY_KEY, JSON.stringify(data));
-  } catch (error) {
-    console.error("Failed to save workspace registry:", error);
-  }
+// Stuffer's typed workspace API is a thin wrapper over the generic
+// barrel-yjs-backend app. Workspace ids are preserved exactly.
+// Local accounts scope each account's registry, settings, sync
+// keys, IndexedDB bodies, and Dropbox tokens; existing
+// single-account data is migrated into a "Default" account on
+// first run (see BarrelBackendApp).
+export const barrelBackendApp = new BarrelBackendApp("stuffer", {
+  backends: [
+    new IndexedDbBackend({ dbNamePrefix: "stuffer-workspace-" }),
+    // Dropbox (app folder) file storage, enabled only when the host
+    // build configures an app key. Tokens are scoped per local
+    // account in localStorage; switching accounts keeps them,
+    // signing out of an account revokes them.
+    new DropboxFileStorageProvider({
+      clientId: import.meta.env.VITE_DROPBOX_CLIENT_ID ?? "",
+      redirectUri: import.meta.env.VITE_DROPBOX_REDIRECT_URI,
+    }),
+    new WebTorrentBackend(),
+  ],
+  registryStorageKey: "stuffer:workspace-registry",
+  // Legacy per-workspace sync keys (pre-barrel local settings) are
+  // only seeded into the migrated "Default" account so one
+  // account's keys never leak into another account's documents.
+  legacyDocumentSettingsReader: (documentId: string) => {
+    const active = barrelBackendApp.getActiveAccount();
+    if (!active || active.name !== "Default") {
+      return { syncKeys: [] };
+    }
+    return { syncKeys: getSyncKeys(documentId) };
+  },
+  onSignOut: (previous) => {
+    dispatchAccountChanged(null, previous);
+  },
+  onAccountChanged: (account, previous) => {
+    dispatchAccountChanged(account, previous);
+  },
+});
+
+export function getBarrelBackendApp(): BarrelBackendApp {
+  return barrelBackendApp;
 }
 
-// Initialize by loading workspace registry
-export async function initializeYDoc() {
-  if (initPromise) return initPromise;
-
-  initPromise = (async () => {
-    const registry = loadWorkspaceRegistry();
-    workspaceRegistry.clear();
-    registry.forEach((meta, key) => workspaceRegistry.set(key, meta));
-  })();
-
-  await initPromise;
+export function getActiveAccount(): AccountInfo | null {
+  return barrelBackendApp.getActiveAccount();
 }
 
-// Get or create a workspace Y.Doc
-export async function getWorkspaceDoc(workspaceKey: string): Promise<Y.Doc> {
-  if (workspaceDocs.has(workspaceKey)) {
-    return workspaceDocs.get(workspaceKey)!;
-  }
-
-  // Create new Y.Doc for workspace
-  const doc = new Y.Doc();
-  const persistence = new IndexeddbPersistence(
-    `stuffer-workspace-${workspaceKey}`,
-    doc
-  );
-
-  // Wait for sync
-  await new Promise<void>((resolve) => {
-    const checkSynced = () => {
-      if (persistence.synced) {
-        resolve();
-      } else {
-        setTimeout(checkSynced, 50);
-      }
-    };
-    checkSynced();
-  });
-
-  // Give IndexedDB a moment to fully populate the doc
-  await new Promise((resolve) => setTimeout(resolve, 100));
-
-  workspaceDocs.set(workspaceKey, doc);
-  workspacePersistence.set(workspaceKey, persistence);
-  return doc;
+export function getAccounts(): AccountInfo[] {
+  return barrelBackendApp.getAccounts();
 }
-// Export for component listeners
+
+export function subscribeToAccountChanges(
+  callback: (account: AccountInfo | null, previous: AccountInfo | null) => void,
+): () => void {
+  return barrelBackendApp.subscribeAccounts(callback);
+}
+
+export async function initializeYDoc(): Promise<void> {
+  await barrelBackendApp.initialize();
+}
+
+export async function getDocumentContainer(
+  workspaceKey: string,
+): Promise<DocumentContainer> {
+  return barrelBackendApp.openDocument(workspaceKey);
+}
+
+export async function getWorkspaceDoc(
+  workspaceKey: string,
+): Promise<Y.Doc> {
+  const container = await barrelBackendApp.openDocument(workspaceKey);
+  return container.doc;
+}
+
 export async function getWorkspaceDocExported(
-  workspaceKey: string
+  workspaceKey: string,
 ): Promise<Y.Doc> {
   return getWorkspaceDoc(workspaceKey);
 }
 
-// Return list of workspaces from registry
 export async function getWorkspacesMap() {
+  const documents = await barrelBackendApp.listDocuments();
   const result = new Map<string, { name: string; key: string }>();
-  for (const [key, metadata] of workspaceRegistry) {
-    result.set(key, { name: metadata.name, key });
+  for (const document of documents) {
+    result.set(document.id, { name: document.name, key: document.id });
   }
   return result;
 }
 
 export async function createWorkspace(name: string) {
   const workspaceKey = `workspace-${Date.now()}`;
-
-  // Create metadata
-  const metadata: WorkspaceMetadata = {
-    name,
-    createdAt: new Date().toISOString(),
-    syncRoomKey: workspaceKey,
-  };
-
-  // Add to registry
-  workspaceRegistry.set(workspaceKey, metadata);
-  saveWorkspaceRegistry();
-
-  // Create and initialize workspace doc
-  const doc = await getWorkspaceDoc(workspaceKey);
+  const container = await barrelBackendApp.createDocument(name, {
+    id: workspaceKey,
+    metadata: { syncRoomKey: workspaceKey },
+  });
+  const doc = container.doc;
   const metadataMap = doc.getMap("metadata");
-  doc.getMap("objects"); // Initialize objects map
-  doc.getMap("tagAliases"); // Initialize tagAliases map
-  doc.getMap("categories"); // Initialize categories map
-
+  doc.getMap("objects");
+  doc.getMap("tagAliases");
+  doc.getMap("categories");
   metadataMap.set("name", name);
-
   return workspaceKey;
 }
 
@@ -144,30 +151,23 @@ export async function getWorkspaceSyncedMetadata(key: string) {
 }
 
 export async function deleteWorkspace(key: string) {
-  // Remove from registry
-  workspaceRegistry.delete(key);
-  saveWorkspaceRegistry();
+  await barrelBackendApp.deleteDocument(key);
+}
 
-  // Destroy doc and persistence
-  const doc = workspaceDocs.get(key);
-  const persistence = workspacePersistence.get(key);
-
-  if (persistence) {
-    persistence.destroy();
-    workspacePersistence.delete(key);
+function getWorkspaceNameSync(workspaceKey: string): string {
+  try {
+    const raw = localStorage.getItem("stuffer:workspace-registry");
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<
+        string,
+        { name?: string }
+      >;
+      return parsed[workspaceKey]?.name ?? "workspace";
+    }
+  } catch {
+    return "workspace";
   }
-
-  if (doc) {
-    doc.destroy();
-    workspaceDocs.delete(key);
-  }
-
-  // Delete from IndexedDB
-  await new Promise<void>((resolve, reject) => {
-    const req = indexedDB.deleteDatabase(`stuffer-workspace-${key}`);
-    req.onsuccess = () => resolve();
-    req.onerror = () => reject(req.error);
-  });
+  return "workspace";
 }
 
 export async function addItem(
@@ -667,277 +667,115 @@ export async function compareContentsToLoadout(
   }
 }
 
-// P2PT provider instances per workspace
-const p2ptProviders = new Map<string, P2PTSyncProvider>();
+// WebRTC/WebTorrent sync: thin delegations to the container's
+// WebTorrent backend, preserving the previous exported signatures.
 
-// Retry timers for P2PT
-const p2ptRetryTimers = new Map<string, number>();
-const p2ptRetryStateByWorkspace = new Map<string, { lastRetryCount: number }>();
-
-/**
- * Enable P2PT sync for a workspace
- */
 export async function enableWebRTC(
   workspaceKey: string,
-  signalingServers: string[] = DEFAULT_TRACKERS,
+  discoveryServers: string[] = [],
 ) {
-  const doc = await getWorkspaceDoc(workspaceKey);
-
-  if (p2ptProviders.has(workspaceKey)) {
-    console.log(`Already connected to P2PT for workspace ${workspaceKey}`);
-    return;
+  const container = await barrelBackendApp.openDocument(workspaceKey);
+  if (discoveryServers.length) {
+    barrelBackendApp.setGlobalAccountSettings({
+      discoveryServers,
+    });
   }
-
-  try {
-    // Get sync keys from local settings
-    const syncKeys = getSyncKeys(workspaceKey);
-
-    if (syncKeys.length === 0) {
-      console.log(
-        `Skipping sync for workspace ${workspaceKey}: No sync keys configured`
-      );
-      return null as any;
-    }
-
-    // Create P2PT provider
-    const provider = new P2PTSyncProvider(doc, syncKeys, signalingServers);
-
-    // Set up status change handler
-    provider.onStatusChange = (status) => {
-      // Store status for getWebRTCStatus
-      console.log(
-        `[P2PT] Status change for ${workspaceKey}:`,
-        status
-      );
-    };
-
-    // Start the provider
-    await provider.start();
-
-    // Store provider instance
-    p2ptProviders.set(workspaceKey, provider);
-
-    clearP2PTRetryTimers(workspaceKey);
-    console.log(
-      `P2PT Sync enabled for workspace ${workspaceKey} with keys: ${syncKeys.join(", ")}`
-    );
-    return provider;
-  } catch (error) {
-    const errorMsg = error instanceof Error ? error.message : String(error);
-    console.error("Failed to enable P2PT sync:", error);
-
-    // Schedule retry with exponential backoff
-    scheduleP2PTRetry(workspaceKey);
-    throw new Error(errorMsg);
+  if (!container.syncKeys.length) {
+    return null as any;
   }
+  await container.connectWebtorrent();
+  return container as any;
 }
 
-/**
- * Add a new sync key and reconnect
- */
 export async function addWorkspaceSyncKey(
   workspaceKey: string,
-  existingKey?: string
+  existingKey?: string,
 ): Promise<string> {
+  const container = await barrelBackendApp.openDocument(workspaceKey);
   const syncKey = existingKey || generateSyncKey();
-  addSyncKey(workspaceKey, syncKey);
-
-  // Reconnect with new key
-  try {
-    disconnectWebRTC(workspaceKey);
-    await enableWebRTC(workspaceKey);
-  } catch (error) {
-    console.error("Failed to reconnect after adding sync key:", error);
-  }
-
+  await container.setSyncConfig({
+    syncKeys: [...container.syncKeys, syncKey],
+  });
   return syncKey;
 }
 
-/**
- * Remove a sync key and reconnect
- */
 export async function removeWorkspaceSyncKey(
   workspaceKey: string,
-  syncKey: string
+  syncKey: string,
 ): Promise<void> {
-  removeSyncKey(workspaceKey, syncKey);
-
-  // Reconnect without the removed key
-  try {
-    disconnectWebRTC(workspaceKey);
-    const syncKeys = getSyncKeys(workspaceKey);
-    if (syncKeys.length > 0) {
-      await enableWebRTC(workspaceKey);
-    }
-  } catch (error) {
-    console.error("Failed to reconnect after removing sync key:", error);
-  }
+  const container = await barrelBackendApp.openDocument(workspaceKey);
+  await container.setSyncConfig({
+    syncKeys: container.syncKeys.filter((key) => key !== syncKey),
+  });
 }
 
 export function disconnectWebRTC(workspaceKey: string) {
-  // Destroy P2PT provider
-  const provider = p2ptProviders.get(workspaceKey);
-  if (provider) {
-    try {
-      provider.destroy();
-    } catch (error) {
-      console.error("Error destroying P2PT provider:", error);
-    }
-    p2ptProviders.delete(workspaceKey);
-  }
-
-  clearP2PTRetryTimers(workspaceKey);
-  console.log(`P2PT Sync disabled for workspace ${workspaceKey}`);
-}
-
-function clearP2PTRetryTimers(workspaceKey: string) {
-  const timer = p2ptRetryTimers.get(workspaceKey);
-  if (timer) {
-    clearTimeout(timer);
-    p2ptRetryTimers.delete(workspaceKey);
+  const container = barrelBackendApp.getOpenedDocument(workspaceKey);
+  if (container) {
+    void container.disconnectWebtorrent();
   }
 }
 
-/**
- * Calculate exponential backoff delay in milliseconds
- * Formula: min(maxDelay, baseDelay * (2 ^ retryCount - 1)) + randomJitter
- */
 export function getWebRTCRetryDelay(
   retryCount: number,
   baseDelay = 1000,
-  maxDelay = 480000
+  maxDelay = 480000,
 ): number {
-  const exponentialDelay = baseDelay * Math.pow(2, Math.max(0, retryCount - 1));
-  const cappedDelay = Math.min(maxDelay, exponentialDelay);
-  const jitter = Math.random() * 0.1 * cappedDelay; // 0-10% jitter
-
-  return cappedDelay + jitter;
-}
-
-function scheduleP2PTRetry(workspaceKey: string) {
-  // Clear any existing retry timer
-  clearP2PTRetryTimers(workspaceKey);
-
-  const retryCount =
-    p2ptRetryStateByWorkspace.get(workspaceKey)?.lastRetryCount || 0;
-  const delayMs = getWebRTCRetryDelay(retryCount);
-
-  console.log(
-    `Scheduling P2PT retry for ${workspaceKey} in ${Math.round(
-      delayMs
-    )}ms (attempt ${retryCount})`
-  );
-
-  const timer = window.setTimeout(() => {
-    p2ptRetryTimers.delete(workspaceKey);
-    console.log(
-      `Attempting P2PT reconnect for ${workspaceKey} (attempt ${retryCount})`
-    );
-    try {
-      enableWebRTC(workspaceKey);
-    } catch (error) {
-      console.error("P2PT retry failed, will try again:", error);
-      // Already scheduled another retry in enableWebRTC
-    }
-  }, delayMs);
-
-  p2ptRetryTimers.set(workspaceKey, timer);
+  return frameworkRetryDelay(retryCount, baseDelay, maxDelay);
 }
 
 export function getWebRTCStatus(workspaceKey: string): {
   connected: boolean;
   peers: number;
   status: string;
-  signalingServer: string;
+  discoveryServer: string;
   retryCount: number;
 } {
-  const provider = p2ptProviders.get(workspaceKey);
-  const retryCount =
-    p2ptRetryStateByWorkspace.get(workspaceKey)?.lastRetryCount || 0;
-
-  if (!provider) {
-    return {
-      connected: false,
-      peers: 0,
-      status: "disconnected",
-      signalingServer: "WebTorrent trackers",
-      retryCount,
-    };
-  }
-
-  const status = provider.getStatus();
-
+  const container = barrelBackendApp.getOpenedDocument(workspaceKey);
+  const status = container
+    ? barrelBackendApp.getWebTorrentStatus(container)
+    : undefined;
   return {
-    connected: status.connected,
-    peers: status.peers,
-    status: status.connected
+    connected: status?.connected ?? false,
+    peers: status?.peers ?? 0,
+    status: status?.connected
       ? `connected (${status.syncKeys.length} sync key(s))`
       : "disconnected",
-    signalingServer: "WebTorrent trackers",
-    retryCount,
+    discoveryServer: "Discovery servers",
+    retryCount: status?.retryCount ?? 0,
   };
 }
 
 export async function updateWorkspaceLocalPeerId(
   workspaceKey: string,
-  newSyncKey: string
+  newSyncKey: string,
 ) {
-  // Legacy function - now adds a sync key instead
-  // Kept for backward compatibility
-  await getWorkspaceDoc(workspaceKey);
-
-  const syncKeys = getSyncKeys(workspaceKey);
-
-  // If no sync keys exist, add this one
-  if (syncKeys.length === 0) {
-    addSyncKey(workspaceKey, newSyncKey);
-  }
-
-  // Reconnect with new room
-  try {
-    disconnectWebRTC(workspaceKey);
-    await enableWebRTC(workspaceKey);
-  } catch (error) {
-    console.error("Failed to reconnect after sync key change:", error);
+  const container = await barrelBackendApp.openDocument(workspaceKey);
+  if (!container.syncKeys.length) {
+    await container.setSyncConfig({ syncKeys: [newSyncKey] });
+  } else {
+    await container.connectWebtorrent();
   }
 }
 
 export async function updateWorkspaceSyncPeerId(
   workspaceKey: string,
-  newSyncKey: string
+  newSyncKey: string,
 ) {
-  // Legacy function - now adds a sync key instead
-  // Kept for backward compatibility
-  await getWorkspaceDoc(workspaceKey);
-
-  const syncKeys = getSyncKeys(workspaceKey);
-
-  // If no sync keys exist, add this one
-  if (syncKeys.length === 0) {
-    addSyncKey(workspaceKey, newSyncKey);
-  }
-
-  // Reconnect with new room
-  try {
-    disconnectWebRTC(workspaceKey);
-    await enableWebRTC(workspaceKey);
-  } catch (error) {
-    console.error("Failed to reconnect after sync key change:", error);
-  }
+  return updateWorkspaceLocalPeerId(workspaceKey, newSyncKey);
 }
 
 export async function updateWorkspaceSyncedMetadataProperty(
   workspaceKey: string,
   property: string,
-  value: any
+  value: any,
 ) {
   const doc = await getWorkspaceDoc(workspaceKey);
   const metadataMap = doc.getMap("metadata");
 
-  // Don't sync syncRoomKey through the shared workspace
   if (property === "syncRoomKey") {
     console.warn(
-      "Use updateWorkspaceSyncKey() instead of updateWorkspaceProperty() for syncRoomKey"
+      "Use updateWorkspaceSyncKey() instead of updateWorkspaceProperty() for syncRoomKey",
     );
     return updateWorkspaceSyncPeerId(workspaceKey, value);
   }
@@ -1259,8 +1097,7 @@ export function downloadWorkspaceFile(
   workspaceKey: string,
   data: Uint8Array<ArrayBuffer>
 ): void {
-  const metadata = workspaceRegistry.get(workspaceKey);
-  const workspaceName = metadata?.name || "workspace";
+  const workspaceName = getWorkspaceNameSync(workspaceKey);
   const timestamp = Date.now();
   const filename = `${workspaceName}-${timestamp}.invupd`;
 
