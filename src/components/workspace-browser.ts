@@ -3,14 +3,13 @@ import { customElement, property, state } from "lit/decorators.js";
 import {
   getItemsOverview,
   getWorkspaceDoc,
-  getWorkspacesMap,
+  getWorkspaceSyncedMetadata,
   getCategories,
   getCategoryItemsOverview,
   getDefaultCategory,
   createLoadout,
   sortItemsForDisplay,
-  getWebRTCStatus,
-  enableWebRTC,
+  getDocumentContainer,
 } from "../services/storage.js";
 import "./nfc-toggle-button.js";
 
@@ -45,6 +44,9 @@ export class WorkspaceBrowser extends LitElement {
   @state()
   declare selectedCategory: string;
 
+  @state()
+  declare syncing: boolean;
+
   private updateListener: ((update: Uint8Array, origin: any) => void) | null =
     null;
 
@@ -56,6 +58,7 @@ export class WorkspaceBrowser extends LitElement {
     this.objects = [];
     this.categories = [];
     this.selectedCategory = "";
+    this.syncing = false;
   }
 
   connectedCallback() {
@@ -63,16 +66,11 @@ export class WorkspaceBrowser extends LitElement {
     this.loadItems();
     this.loadCategories();
     this.setupYjsListener();
-    this.startStatusPolling();
   }
 
   disconnectedCallback() {
     super.disconnectedCallback();
     this.cleanupYjsListener();
-    if (this.statusInterval !== null) {
-      window.clearInterval(this.statusInterval);
-      this.statusInterval = null;
-    }
   }
 
   private navigateToScanner() {
@@ -132,8 +130,12 @@ export class WorkspaceBrowser extends LitElement {
           await getItemsOverview(this.workspaceKey)
         );
       }
-      this.workspaceName = (await getWorkspacesMap()).get(this.workspaceKey)
-        ?.name as string;
+      // Name comes from the doc itself: listing every workspace
+      // (a full cloud discovery walk) on each doc update was a
+      // request storm against file backends.
+      const metadata = await getWorkspaceSyncedMetadata(this.workspaceKey);
+      const name = metadata.get("name") as string | undefined;
+      if (name) this.workspaceName = name;
     } catch (error) {
       console.error("Failed to load items:", error);
       this.objects = [];
@@ -183,9 +185,8 @@ export class WorkspaceBrowser extends LitElement {
             this.searchQuery = (e.target as HTMLInputElement).value;
           }}
         />
-        <button class="status" @click=${async () => await enableWebRTC(this.workspaceKey)}>Sync:
-          ${this.connected ? "On" : "Off"}
-          ${this.peerCount > 0 ? ` (${this.peerCount} peers)` : ""}
+        <button @click=${() => this.handleSyncNow()} ?disabled=${this.syncing}>
+          ${this.syncing ? "Syncing..." : "Sync Now"}
         </button>
         <button @click=${() => this.addItem()}>Add Item</button>
         <button @click=${() => this.navigateToScanner()}>Scanner</button>
@@ -256,33 +257,18 @@ export class WorkspaceBrowser extends LitElement {
   }
 
 
-    @state()
-    declare connected: boolean;
-
-    @state()
-    declare peerCount: number;
-
-    private statusInterval: number | null = null;
-
-
-    private startStatusPolling() {
-      this.updateStatus();
-      this.statusInterval = window.setInterval(() => {
-        this.updateStatus();
-      }, 2000);
+  private async handleSyncNow() {
+    if (!this.workspaceKey || this.syncing) return;
+    this.syncing = true;
+    try {
+      const container = await getDocumentContainer(this.workspaceKey);
+      await container.syncNow();
+    } catch (error) {
+      console.error("Failed to sync:", error);
+    } finally {
+      this.syncing = false;
     }
-  
-    private updateStatus() {
-      if (!this.workspaceKey) return;
-  
-      try {
-        const status = getWebRTCStatus(this.workspaceKey);
-        this.connected = status.connected;
-        this.peerCount = status.peers;
-      } catch (error) {
-        console.error("Failed to update WebRTC status:", error);
-      }
-    }
+  }
 
   private addItem() {
     this.dispatchEvent(

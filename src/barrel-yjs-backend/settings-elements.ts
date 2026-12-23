@@ -6,6 +6,10 @@ import type { AccountInfo, SyncStatus } from "./types.js";
 import { generateSyncKey } from "./webtorrent-backend.js";
 import type { GoogleDriveFileStorageProvider } from "./google-drive-provider.js";
 import type { DropboxFileStorageProvider } from "./dropbox-provider.js";
+import type {
+  RemoteStorageFileStorageProvider,
+  RemoteStorageRemoteInfo,
+} from "./remotestorage-provider.js";
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -586,6 +590,143 @@ export class BarrelDropboxSettings extends LitElement {
   }
 }
 
+@customElement("barrel-remotestorage-settings")
+export class BarrelRemoteStorageSettings extends LitElement {
+  override createRenderRoot() {
+    return this;
+  }
+
+  @property() declare provider: RemoteStorageFileStorageProvider | null;
+
+  @state() declare remotes: RemoteStorageRemoteInfo[];
+  @state() declare newAddress: string;
+  @state() declare error: string | null;
+  @state() declare busy: boolean;
+
+  constructor() {
+    super();
+    this.provider = null;
+    this.remotes = [];
+    this.newAddress = "";
+    this.error = null;
+    this.busy = false;
+  }
+
+  connectedCallback(): void {
+    super.connectedCallback();
+    this.refresh();
+  }
+
+  private refresh(): void {
+    this.remotes = this.provider?.getRemotes() ?? [];
+    this.error = this.provider?.getLastError() ?? this.error;
+  }
+
+  private async connect(): Promise<void> {
+    if (!this.provider) return;
+    const address = this.newAddress.trim();
+    if (!address) {
+      this.error = "Please enter a storage address (user@host)";
+      return;
+    }
+    this.busy = true;
+    try {
+      // Redirects the browser to the storage server; only
+      // discovery/validation errors reach the catch.
+      await this.provider.connect(address);
+      this.error = null;
+    } catch (error) {
+      this.error = `RemoteStorage connect failed: ${String(error)}`;
+    } finally {
+      this.busy = false;
+      this.refresh();
+    }
+  }
+
+  private disconnect(address: string): void {
+    if (!this.provider) return;
+    if (!confirm(`Forget ${address}? Remote data is kept on the server.`)) {
+      return;
+    }
+    this.provider.disconnectRemote(address);
+    this.refresh();
+  }
+
+  render() {
+    return html`
+      <div class="section">
+        <h3>RemoteStorage</h3>
+        <div class="info">
+          Connect self-hosted or commercial remoteStorage servers
+          (for example 5apps). No app registration is needed: the
+          OAuth client id is this app's origin. Connect as many
+          remotes as you like (cloud and LAN servers at the same
+          time); writes go to all of them, reads use the first that
+          answers. Data lives under this app's category folder;
+          disconnecting only forgets credentials, never remote data.
+        </div>
+        ${this.error ? html`<div class="warning">${this.error}</div>` : ""}
+        ${this.remotes.length
+          ? html`
+              <div class="sync-keys-list">
+                ${this.remotes.map(
+                  (remote) => html`
+                    <div class="sync-key-item">
+                      <input
+                        type="text"
+                        class="readonly"
+                        .value=${remote.address}
+                        readonly
+                        style="font-family: monospace; font-size: 0.85rem;"
+                      />
+                      <span
+                        class="status-value"
+                        style="white-space: nowrap; font-size: 0.9rem;"
+                      >
+                        ${remote.connected ? "Connected" : "Disconnected"}
+                      </span>
+                      <button
+                        class="danger"
+                        @click=${() => this.disconnect(remote.address)}
+                        title="Forget this remote"
+                      >
+                        Disconnect
+                      </button>
+                    </div>
+                  `,
+                )}
+              </div>
+            `
+          : html`
+              <div class="info" style="padding: 0.5rem;">
+                No remotes connected. Add one below.
+              </div>
+            `}
+        <div
+          style="margin-top: 1rem; display: flex; gap: 0.5rem;"
+        >
+          <input
+            type="text"
+            .value=${this.newAddress}
+            @input=${(e: Event) => {
+              this.newAddress = (e.target as HTMLInputElement).value;
+            }}
+            placeholder="user@host (e.g. you@5apps.com)"
+            style="flex: 1; font-family: monospace; font-size: 0.85rem;"
+          />
+          <button
+            @click=${() => void this.connect()}
+            ?disabled=${this.busy}
+            style="white-space: nowrap;"
+          >
+            Connect
+          </button>
+        </div>
+      </div>
+    `;
+  }
+}
+
 @customElement("barrel-document-settings")
 export class BarrelDocumentSettings extends LitElement {
   override createRenderRoot() {
@@ -1159,5 +1300,6 @@ declare global {
     "barrel-webtorrent-global-settings": BarrelWebTorrentGlobalSettings;
     "barrel-google-drive-settings": BarrelGoogleDriveSettings;
     "barrel-dropbox-settings": BarrelDropboxSettings;
+    "barrel-remotestorage-settings": BarrelRemoteStorageSettings;
   }
 }

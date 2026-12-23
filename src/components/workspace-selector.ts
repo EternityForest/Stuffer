@@ -3,6 +3,9 @@ import { customElement, state } from 'lit/decorators.js';
 import { initializeYDoc, getWorkspacesMap, createWorkspace, deleteWorkspace, getActiveAccount, subscribeToAccountChanges } from '../services/storage.js';
 import type { AccountInfo } from '../services/storage.js';
 
+// The workspace list comes from the backend's persisted document
+// list cache (per account, in localStorage); it is only re-discovered
+// when there is no cache yet or when the user presses Refresh.
 @customElement('workspace-selector')
 export class WorkspaceSelector extends LitElement {
   override createRenderRoot() {
@@ -35,13 +38,13 @@ export class WorkspaceSelector extends LitElement {
     this.unsubscribeAccounts = subscribeToAccountChanges(async (account) => {
       this.activeAccount = account;
       if (account) {
-        await this.loadWorkspaces();
+        await this.loadWorkspaces(false, true);
       } else {
         this.workspaces = [];
       }
     });
     if (this.activeAccount) {
-      await this.loadWorkspaces();
+      await this.loadWorkspaces(false, true);
     }
   }
 
@@ -51,9 +54,9 @@ export class WorkspaceSelector extends LitElement {
     super.disconnectedCallback();
   }
 
-  private async loadWorkspaces() {
+  private async loadWorkspaces(forceRefresh = false, allowStale = false) {
     try {
-      const workspacesMap = await getWorkspacesMap();
+      const workspacesMap = await getWorkspacesMap({ forceRefresh, allowStale });
       const workspacesList: Array<{ key: string; name: string }> = [];
 
       workspacesMap.forEach((workspace) => {
@@ -71,7 +74,8 @@ export class WorkspaceSelector extends LitElement {
     if (this.workspaceName.trim()) {
       await createWorkspace(this.workspaceName);
       this.workspaceName = '';
-      await this.loadWorkspaces();
+      // Local mutation already updated the cached list; no cloud walk.
+      await this.loadWorkspaces(false, true);
     }
   }
 
@@ -89,8 +93,12 @@ export class WorkspaceSelector extends LitElement {
   private async handleDelete(workspaceKey: string) {
     if (confirm('Are you sure you want to delete this workspace?')) {
       await deleteWorkspace(workspaceKey);
-      await this.loadWorkspaces();
+      await this.loadWorkspaces(false, true);
     }
+  }
+
+  private async handleRefresh() {
+    await this.loadWorkspaces(true);
   }
 
   render() {
@@ -119,7 +127,10 @@ export class WorkspaceSelector extends LitElement {
           </div>
         </form>
 
-        <h2>Existing Workspaces</h2>
+        <div class="tool-bar">
+          <h2 style="flex: 1;">Existing Workspaces</h2>
+          <button @click=${() => this.handleRefresh()} title="Reload workspace list from cloud storage">Refresh</button>
+        </div>
         <div class="workspaces-list">
           ${this.workspaces.length > 0 ? html`
             ${this.workspaces.map(workspace => html`

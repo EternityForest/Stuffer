@@ -1,5 +1,5 @@
 import * as Y from "yjs";
-import { IndexeddbPersistence } from "y-indexeddb";
+import { IndexeddbPersistence, storeState } from "y-indexeddb";
 import { Backend } from "./types.js";
 import type { AccountInfo, BackendSyncStatus } from "./types.js";
 import type { DocumentContainer } from "./document-container.js";
@@ -17,6 +17,14 @@ export class IndexedDbBackend extends Backend {
     string,
     IndexeddbPersistence
   >();
+  // Whether each document's persistence actually reached `synced`.
+  // An unavailable/blocked IndexedDB otherwise fails silently: the
+  // doc stays in memory only and reloads come back empty.
+  private syncStateByDocument = new Map<
+    string,
+    { ok: boolean; error?: string }
+  >();
+  private unloadHooksInstalled = false;
 
   constructor(options: IndexedDbBackendOptions = {}) {
     super();
@@ -139,7 +147,16 @@ export class IndexedDbBackend extends Backend {
     if (!this.isEnabled()) {
       return { status: "disabled", detail: "Local persistence off" };
     }
-    void container;
+    const state = this.syncStateByDocument.get(container.id);
+    if (!state) {
+      return { status: "loading", detail: "IndexedDB" };
+    }
+    if (!state.ok) {
+      return {
+        status: "error",
+        detail: state.error ?? "IndexedDB unavailable; data is in memory only",
+      };
+    }
     return { status: "ready", detail: "IndexedDB" };
   }
 
@@ -148,36 +165,94 @@ export class IndexedDbBackend extends Backend {
   ): Promise<void> {
     if (!this.isEnabled()) return;
     if (this.persistenceByDocument.has(container.id)) return;
-    if (typeof indexedDB === "undefined") return;
+    if (typeof indexedDB === "undefined") {
+      this.syncStateByDocument.set(container.id, {
+        ok: false,
+        error: "IndexedDB is not available in this browser",
+      });
+      console.error(
+        "[barrel-yjs-backend] IndexedDB is not available; " +
+          `document ${container.id} will not persist across reloads.`,
+      );
+      return;
+    }
     const persistence = new IndexeddbPersistence(
       this.databaseName(container.id),
       container.doc,
     );
     this.persistenceByDocument.set(container.id, persistence);
-    await this.waitForSynced(persistence);
+    this.installUnloadHooks();
+    const synced = await this.waitForSynced(persistence);
+    if (synced) {
+      this.syncStateByDocument.set(container.id, { ok: true });
+    } else {
+      this.syncStateByDocument.set(container.id, {
+        ok: false,
+        error:
+          "IndexedDB did not sync within 5s; document is in memory only",
+      });
+      console.error(
+        "[barrel-yjs-backend] IndexedDB did not sync for " +
+          `document ${container.id}; data will not persist across reloads.`,
+      );
+    }
   }
 
   private async waitForSynced(
     persistence: IndexeddbPersistence,
-  ): Promise<void> {
-    if (persistence.synced) return;
-    await new Promise<void>((resolve) => {
+  ): Promise<boolean> {
+    if (persistence.synced) return true;
+    return new Promise<boolean>((resolve) => {
       let polls = 0;
-      const finish = (): void => {
-        persistence.off("synced", finish);
-        resolve();
+      const finish = (synced: boolean): void => {
+        persistence.off("synced", onSynced);
+        resolve(synced);
       };
-      persistence.on("synced", finish);
+      const onSynced = (): void => finish(true);
+      persistence.on("synced", onSynced);
       const poll = (): void => {
         polls += 1;
-        if (persistence.synced || polls > 100) {
-          finish();
+        if (persistence.synced) {
+          finish(true);
+          return;
+        }
+        if (polls > 100) {
+          finish(false);
           return;
         }
         setTimeout(poll, 50);
       };
       poll();
     });
+  }
+
+  /**
+   * Best-effort full-state flush when the page is hidden or
+   * unloaded: individual updates are written asynchronously and
+   * an unload before the transaction commits would lose them.
+   */
+  private installUnloadHooks(): void {
+    if (this.unloadHooksInstalled) return;
+    this.unloadHooksInstalled = true;
+    const flush = (): void => {
+      for (const persistence of this.persistenceByDocument.values()) {
+        storeState(persistence).catch(() => {
+          // Best effort only; nothing more can be done on unload.
+        });
+      }
+    };
+    try {
+      if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState === "hidden") flush();
+        });
+      }
+      if (typeof window !== "undefined") {
+        window.addEventListener("pagehide", flush);
+      }
+    } catch {
+      // No DOM available (tests); hooks skipped.
+    }
   }
 
   private deleteDatabase(name: string): Promise<void> {

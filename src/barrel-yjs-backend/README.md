@@ -51,6 +51,9 @@ document.body.appendChild(container.getDocumentSettingsElement());
   `flushIntervalMinutes` (minimum 3) and immediately on
   `container.flush()` / `container.syncNow()`. Flushes hold a Web
   Lock (`{appId}:flush`) so only one runs per app at a time.
+  See [SYNC-PROTOCOL.md](SYNC-PROTOCOL.md) for the full on-the-wire
+  protocol: path layout, `document.json` fields, pull/flush
+  semantics, migration detection, and compaction.
 - **Compaction**: when a generation folder holds more than 128
   `.upd` files, a flush imports every file, writes one full-state
   file, then deletes the imported files.
@@ -64,6 +67,22 @@ document.body.appendChild(container.getDocumentSettingsElement());
 - **Sync keys** live per document. They are kept in localStorage and
   mirrored into the cloud `document.json`, so a fresh device that
   opens the document inherits them.
+- **Request discipline.** Opening a document never pulls cloud
+  contents (only local persistence plus a `document.json` metadata
+  read when the registry doesn't know it); cloud state arrives via
+  `container.syncNow()` (Sync Now buttons) or change
+  subscriptions. `syncNow()` and automatic/subscription pulls are
+  rate-limited to one per minute per document to protect file
+  backends from request storms and provider rate limits.
+  `app.listDocuments()` serves a per-account cache persisted in
+  localStorage (`{appId}:account:{accountId}:document-list-cache-v1`)
+  and re-discovers only on `forceRefresh`, so the document list is
+  free after the first load, including across page reloads.
+- **Download caching.** Providers may expose `listEntries()` with
+  ETags; pulls validate downloaded bytes against listing ETags so
+  unchanged `.upd` files are never re-downloaded. `document.json`
+  is rewritten on every flush and therefore re-downloads on the
+  next pull.
 - **Global account settings** (discovery servers, flush interval,
   local persistence, backend slices) live in localStorage keyed by app
   id and are edited through `<barrel-account-home>`. The storage keys
@@ -129,6 +148,26 @@ redirect flow with offline tokens: access and refresh tokens are kept
 in `localStorage` until the user signs out from Account Settings.
 Stuffer wires this up from `VITE_DROPBOX_CLIENT_ID` /
 `VITE_DROPBOX_REDIRECT_URI`.
+
+`RemoteStorageFileStorageProvider` stores files on one or more
+[remoteStorage](https://remotestorage.io/) servers (self-hosted or
+commercial — discovery is uniform via WebFinger, so new server
+options work without code changes). **No client preregistration is
+needed**: the OAuth client id is the app origin and the scope is
+`{category}:rw`, where `category` is passed in code so different
+apps never touch each other's data (Stuffer uses
+`cooperskeep-stuffer`). One provider instance manages every
+connected remote at once: writes fan out to all of them, listings
+are unioned, reads take the first hit — so a cloud server and a LAN
+server can be used simultaneously. Known siblings
+(`remotestorage.js`) are deliberately not used: that library owns
+its own cache/sync layer, which conflicts with barrel's flush/pull
+model. Remotes are scoped per local account like other cloud
+credentials (`barrelbackend-remotestorage-remotes:{accountId}`);
+disconnecting only forgets credentials, never remote data.
+Note: plain-HTTP LAN servers work only when the app itself is
+served over HTTP too (browsers block HTTP storage from HTTPS
+pages).
 
 ## Discovery servers (WebTorrent peer discovery)
 

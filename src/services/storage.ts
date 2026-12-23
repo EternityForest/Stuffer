@@ -8,6 +8,7 @@ import { getSyncKeys } from "./local-settings.js";
 import {
   BarrelBackendApp,
   DropboxFileStorageProvider,
+  RemoteStorageFileStorageProvider,
   IndexedDbBackend,
   WebTorrentBackend,
   generateSyncKey,
@@ -58,6 +59,14 @@ export const barrelBackendApp = new BarrelBackendApp("stuffer", {
     new DropboxFileStorageProvider({
       clientId: import.meta.env.VITE_DROPBOX_CLIENT_ID ?? "",
       redirectUri: import.meta.env.VITE_DROPBOX_REDIRECT_URI,
+    }),
+    // remoteStorage (self-hosted or commercial servers): no app
+    // registration needed. Category isolates Stuffer's data from
+    // other apps on the same server. Users connect remotes in
+    // Account Settings; the provider stays skipped until at least
+    // one remote is connected.
+    new RemoteStorageFileStorageProvider({
+      category: "cooperskeep-stuffer",
     }),
     new WebTorrentBackend(),
   ],
@@ -121,8 +130,10 @@ export async function getWorkspaceDocExported(
   return getWorkspaceDoc(workspaceKey);
 }
 
-export async function getWorkspacesMap() {
-  const documents = await barrelBackendApp.listDocuments();
+export async function getWorkspacesMap(
+  options: { forceRefresh?: boolean; allowStale?: boolean } = {},
+) {
+  const documents = await barrelBackendApp.listDocuments(options);
   const result = new Map<string, { name: string; key: string }>();
   for (const document of documents) {
     result.set(document.id, { name: document.name, key: document.id });

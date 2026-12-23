@@ -1,4 +1,8 @@
-import { FileStorageProvider, normalizePath } from "./file-storage.js";
+import {
+  FileStorageProvider,
+  normalizePath,
+  type FileListingEntry,
+} from "./file-storage.js";
 import type { AccountInfo, BackendSyncStatus } from "./types.js";
 import type { DocumentContainer } from "./document-container.js";
 
@@ -98,6 +102,8 @@ interface DropboxEntry {
   path_display?: string;
   path_lower?: string;
   name?: string;
+  rev?: string;
+  size?: number;
 }
 
 interface DropboxErrorBody {
@@ -369,8 +375,44 @@ export class DropboxFileStorageProvider extends FileStorageProvider {
   }
 
   async list(folder: string): Promise<string[]> {
+    const entries = await this.listEntries(folder);
+    return entries.map((entry) => entry.path);
+  }
+
+  override async listEntries(
+    folder: string,
+  ): Promise<FileListingEntry[]> {
     try {
-      return await this.listEntries(folder);
+      const result: FileListingEntry[] = [];
+      let page = await this.apiJson<{
+        entries?: DropboxEntry[];
+        has_more?: boolean;
+        cursor?: string;
+      }>("files/list_folder", {
+        path: this.dropboxPath(folder),
+        recursive: true,
+        include_deleted: false,
+        limit: 2000,
+      });
+      for (;;) {
+        for (const entry of page.entries ?? []) {
+          if (entry[".tag"] !== "file") continue;
+          const full = entry.path_display ?? entry.path_lower ?? "";
+          const relative = this.relativeDropboxPath(full);
+          if (!relative) continue;
+          result.push({
+            path: relative,
+            etag: entry.rev,
+            length: entry.size,
+          });
+        }
+        if (!page.has_more || !page.cursor) break;
+        page = await this.apiJson("files/list_folder/continue", {
+          cursor: page.cursor,
+        });
+      }
+      result.sort((a, b) => a.path.localeCompare(b.path));
+      return result;
     } catch (error) {
       // Dropbox 409s on list_folder for a missing folder; the
       // FileStorageProvider contract treats that as an empty folder
@@ -381,34 +423,6 @@ export class DropboxFileStorageProvider extends FileStorageProvider {
       }
       throw error;
     }
-  }
-
-  private async listEntries(folder: string): Promise<string[]> {
-    const result: string[] = [];
-    let page = await this.apiJson<{
-      entries?: DropboxEntry[];
-      has_more?: boolean;
-      cursor?: string;
-    }>("files/list_folder", {
-      path: this.dropboxPath(folder),
-      recursive: true,
-      include_deleted: false,
-      limit: 2000,
-    });
-    for (;;) {
-      for (const entry of page.entries ?? []) {
-        if (entry[".tag"] !== "file") continue;
-        const full = entry.path_display ?? entry.path_lower ?? "";
-        const relative = this.relativeDropboxPath(full);
-        if (relative) result.push(relative);
-      }
-      if (!page.has_more || !page.cursor) break;
-      page = await this.apiJson("files/list_folder/continue", {
-        cursor: page.cursor,
-      });
-    }
-    result.sort();
-    return result;
   }
 
   async put(path: string, data: Uint8Array): Promise<void> {

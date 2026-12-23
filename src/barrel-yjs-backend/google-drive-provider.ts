@@ -1,4 +1,5 @@
 import { FileStorageProvider, baseName, parentFolder } from "./file-storage.js";
+import type { FileListingEntry } from "./file-storage.js";
 import type { AccountInfo, BackendSyncStatus } from "./types.js";
 import type { DocumentContainer } from "./document-container.js";
 
@@ -14,6 +15,8 @@ interface DriveFileRef {
   id: string;
   name: string;
   mimeType?: string;
+  md5Checksum?: string;
+  size?: string;
 }
 
 export class GoogleDriveFileStorageProvider extends FileStorageProvider {
@@ -192,6 +195,40 @@ export class GoogleDriveFileStorageProvider extends FileStorageProvider {
     }
   }
 
+  override async listEntries(
+    folder: string,
+  ): Promise<FileListingEntry[]> {
+    const result: FileListingEntry[] = [];
+    await this.listRecursiveEntries(folder, 0, result);
+    result.sort((a, b) => a.path.localeCompare(b.path));
+    return result;
+  }
+
+  private async listRecursiveEntries(
+    folder: string,
+    depth: number,
+    result: FileListingEntry[],
+  ): Promise<void> {
+    if (depth > MAX_LIST_DEPTH) return;
+    const folderId = await this.ensureFolderPath(folder, false);
+    if (!folderId) return;
+    const children = await this.listChildren(folderId);
+    for (const child of children) {
+      const childPath = folder ? `${folder}/${child.name}` : child.name;
+      if (child.mimeType === DRIVE_FOLDER_MIME) {
+        this.folderIds.set(childPath, child.id);
+        await this.listRecursiveEntries(childPath, depth + 1, result);
+      } else {
+        const size = child.size ? Number(child.size) : undefined;
+        result.push({
+          path: childPath,
+          etag: child.md5Checksum,
+          length: size !== undefined && Number.isFinite(size) ? size : undefined,
+        });
+      }
+    }
+  }
+
   private async ensureFolderPath(
     path: string,
     create: boolean,
@@ -269,7 +306,7 @@ export class GoogleDriveFileStorageProvider extends FileStorageProvider {
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
       const params = new URLSearchParams({
         q: query,
-        fields: "nextPageToken,files(id,name,mimeType)",
+        fields: "nextPageToken,files(id,name,mimeType,md5Checksum,size)",
         pageSize: "1000",
         spaces: "appDataFolder",
       });

@@ -1,6 +1,6 @@
 import * as Y from "yjs";
 import { FileStorageProvider } from "./file-storage.js";
-import { DocumentContainer, discoverGenerations, listCloudDocumentIds, readCloudDocumentFile } from "./document-container.js";
+import { DocumentContainer, discoverGenerations, highestGenerationsFromPaths, listCloudDocumentPaths, readCloudDocumentFile } from "./document-container.js";
 import { getGeneration, metaMap, setGeneration } from "./types.js";
 import type {
   AccountInfo,
@@ -153,6 +153,14 @@ export class BarrelBackendApp {
 
   private registry = new Map<string, DocumentMetadata>();
   private containers = new Map<string, DocumentContainer>();
+  // listDocuments() walks whole cloud folder trees, so results are
+  // cached in memory AND persisted to localStorage per account
+  // until an explicit refresh. Local mutations update the cache
+  // incrementally; only account changes invalidate it.
+  private listCache: {
+    at: number;
+    result: DocumentSummary[];
+  } | null = null;
   private initPromise: Promise<void> | null = null;
   private flushQueue: Promise<unknown> = Promise.resolve();
   private initializing = false;
@@ -429,6 +437,7 @@ export class BarrelBackendApp {
       const previous = { ...target };
       this.activeAccountId = null;
       this.saveAccountsIndex();
+      this.invalidateListCache();
       this.registry.clear();
       await this.notifyBackendsAccountChanged(null, previous);
       if (this.options.onAccountChanged) {
@@ -475,9 +484,11 @@ export class BarrelBackendApp {
     }
     storageRemove(this.getAccountStorageKey("account-settings-v2", accountId));
     storageRemove(this.getAccountStorageKey("document-settings-v2", accountId));
+    storageRemove(this.getAccountStorageKey("document-list-cache-v1", accountId));
     storageRemove(this.scopedRegistryKey(accountId));
     this.accounts = this.accounts.filter((item) => item.id !== accountId);
     this.saveAccountsIndex();
+    this.invalidateListCache();
   }
 
   /**
@@ -537,6 +548,7 @@ export class BarrelBackendApp {
     }
     this.activeAccountId = accountId;
     this.saveAccountsIndex();
+    this.invalidateListCache();
     this.reloadRegistryForActiveAccount();
     await this.notifyBackendsAccountChanged({ ...target }, previous);
     if (this.options.onAccountChanged) {
@@ -862,6 +874,13 @@ export class BarrelBackendApp {
       container.metadata = merged;
     }
     this.saveRegistry();
+    this.upsertListCacheEntry({
+      id: documentId,
+      name: merged.name,
+      createdAt: merged.createdAt,
+      generation:
+        typeof merged.generation === "number" ? merged.generation : 1,
+    });
   }
 
   async createDocument(
@@ -890,6 +909,12 @@ export class BarrelBackendApp {
     };
     this.registry.set(id, metadata);
     this.saveRegistry();
+    this.upsertListCacheEntry({
+      id,
+      name: metadata.name,
+      createdAt: metadata.createdAt,
+      generation: 1,
+    });
 
     const doc = new Y.Doc();
     metaMap(doc).set("documentId", id);
@@ -959,9 +984,21 @@ export class BarrelBackendApp {
     await container.close();
   }
 
-  async listDocuments(): Promise<DocumentSummary[]> {
+  async listDocuments(
+    options: { forceRefresh?: boolean; allowStale?: boolean } = {},
+  ): Promise<DocumentSummary[]> {
     await this.initialize();
     this.assertActiveAccount();
+    if (!this.listCache) {
+      this.restoreListCache();
+    }
+    if (this.listCache && !options.forceRefresh) {
+      // The cache is valid until an explicit refresh or an account
+      // change; allowStale documents that callers may serve it
+      // without re-discovery.
+      void options.allowStale;
+      return this.listCache.result.map((summary) => ({ ...summary }));
+    }
     const summaries = new Map<string, DocumentSummary>();
     for (const [id, metadata] of this.registry) {
       summaries.set(id, {
@@ -973,26 +1010,23 @@ export class BarrelBackendApp {
       });
     }
     for (const provider of this.getFileProviders()) {
-      const ids = await listCloudDocumentIds(provider, this.appId);
-      for (const id of ids) {
-        const discovery = await discoverGenerations(
-          provider,
-          this.appId,
-          id,
-        );
-        if (discovery.highest === null) continue;
+      // One recursive listing per provider; generations are derived
+      // from the paths instead of re-listing per document.
+      const paths = await listCloudDocumentPaths(provider, this.appId);
+      const generations = highestGenerationsFromPaths(paths, this.appId);
+      for (const [id, highest] of generations) {
         const cloudFile = await readCloudDocumentFile(
           provider,
           this.appId,
           id,
-          discovery.highest,
+          highest,
         );
         const existing = summaries.get(id);
         summaries.set(id, {
           id,
           name: cloudFile?.name ?? existing?.name ?? id,
           createdAt: cloudFile?.createdAt ?? existing?.createdAt ?? "",
-          generation: discovery.highest,
+          generation: highest,
         });
         if (!this.registry.has(id) && cloudFile) {
           this.registry.set(id, {
@@ -1007,9 +1041,91 @@ export class BarrelBackendApp {
     if (summaries.size !== this.registry.size) {
       this.saveRegistry();
     }
-    return [...summaries.values()].sort((a, b) =>
+    const result = [...summaries.values()].sort((a, b) =>
       a.createdAt.localeCompare(b.createdAt),
     );
+    this.listCache = {
+      at: Date.now(),
+      result: result.map((summary) => ({ ...summary })),
+    };
+    this.persistListCache();
+    return result;
+  }
+
+  private listCacheStorageKey(): string {
+    return this.getAccountStorageKey("document-list-cache-v1");
+  }
+
+  private restoreListCache(): void {
+    let raw: string | null = null;
+    try {
+      raw = storageGet(this.listCacheStorageKey());
+    } catch {
+      return;
+    }
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as { result?: unknown };
+      if (!Array.isArray(parsed.result)) return;
+      const result: DocumentSummary[] = [];
+      for (const item of parsed.result) {
+        const summary = item as Partial<DocumentSummary>;
+        if (typeof summary.id !== "string") continue;
+        result.push({
+          id: summary.id,
+          name: typeof summary.name === "string" ? summary.name : summary.id,
+          createdAt:
+            typeof summary.createdAt === "string" ? summary.createdAt : "",
+          generation:
+            typeof summary.generation === "number" ? summary.generation : 1,
+        });
+      }
+      this.listCache = { at: Date.now(), result };
+    } catch {
+      this.listCache = null;
+    }
+  }
+
+  private persistListCache(): void {
+    if (!this.listCache) return;
+    try {
+      storageSet(
+        this.listCacheStorageKey(),
+        JSON.stringify({ at: this.listCache.at, result: this.listCache.result }),
+      );
+    } catch {
+      // Storage unavailable; the in-memory cache still applies.
+    }
+  }
+
+  private invalidateListCache(): void {
+    this.listCache = null;
+  }
+
+  // Local mutations update the list cache in place so the next
+  // listDocuments() never needs a cloud walk for them.
+  private upsertListCacheEntry(summary: DocumentSummary): void {
+    if (!this.listCache) return;
+    const index = this.listCache.result.findIndex(
+      (item) => item.id === summary.id,
+    );
+    if (index >= 0) {
+      this.listCache.result[index] = { ...summary };
+    } else {
+      this.listCache.result.push({ ...summary });
+      this.listCache.result.sort((a, b) =>
+        a.createdAt.localeCompare(b.createdAt),
+      );
+    }
+    this.persistListCache();
+  }
+
+  private removeListCacheEntry(documentId: string): void {
+    if (!this.listCache) return;
+    this.listCache.result = this.listCache.result.filter(
+      (item) => item.id !== documentId,
+    );
+    this.persistListCache();
   }
 
   async deleteDocument(documentId: string): Promise<void> {
@@ -1029,6 +1145,7 @@ export class BarrelBackendApp {
     }
     this.registry.delete(documentId);
     this.saveRegistry();
+    this.removeListCacheEntry(documentId);
   }
 
   getFileProviders(): FileStorageProvider[] {

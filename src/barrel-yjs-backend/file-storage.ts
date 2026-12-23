@@ -4,11 +4,33 @@ import type { DocumentContainer } from "./document-container.js";
 
 export type ChangedCallback = () => void;
 
+/**
+ * A file from a folder listing. `etag` is the provider's change
+ * token for the file's content (remoteStorage ETag, Dropbox rev,
+ * Drive md5Checksum, …); when present, callers can skip
+ * re-downloading files they already applied.
+ */
+export interface FileListingEntry {
+  path: string;
+  etag?: string;
+  length?: number;
+}
+
 export abstract class FileStorageProvider extends Backend {
   abstract read(path: string): Promise<Uint8Array>;
   abstract list(folder: string): Promise<string[]>;
   abstract put(path: string, data: Uint8Array): Promise<void>;
   abstract delete(path: string): Promise<void>;
+
+  /**
+   * Recursive folder listing with change tokens. Providers that
+   * can report them (remoteStorage, Dropbox, Drive) override this;
+   * the default derives etag-less entries from list().
+   */
+  async listEntries(folder: string): Promise<FileListingEntry[]> {
+    const paths = await this.list(folder);
+    return paths.map((path) => ({ path }));
+  }
 
   /**
    * Whether this provider can currently read/write (for example,

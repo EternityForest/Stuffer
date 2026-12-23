@@ -8,6 +8,7 @@ import {
   encodeCloudDocumentFile,
   generationFolder,
   generationFromFolderName,
+  type FileListingEntry,
 } from "./file-storage.js";
 import {
   bytesEqual,
@@ -60,23 +61,49 @@ export async function listCloudDocumentIds(
   provider: FileStorageProvider,
   appId: string,
 ): Promise<string[]> {
-  const folder = `barrelbackend/${appId}`;
-  let paths: string[] = [];
+  const paths = await listCloudDocumentPaths(provider, appId);
+  return [...highestGenerationsFromPaths(paths, appId).keys()].sort();
+}
+
+/**
+ * All file paths under an app folder (one recursive listing).
+ * Callers that need per-document generations should derive them
+ * from the paths instead of re-listing per document.
+ */
+export async function listCloudDocumentPaths(
+  provider: FileStorageProvider,
+  appId: string,
+): Promise<string[]> {
   try {
-    paths = await provider.list(folder);
+    return await provider.list(`barrelbackend/${appId}`);
   } catch {
     return [];
   }
+}
+
+/**
+ * Highest generation per document id, derived from a full listing
+ * of the app folder.
+ */
+export function highestGenerationsFromPaths(
+  paths: string[],
+  appId: string,
+): Map<string, number> {
+  const folder = `barrelbackend/${appId}`;
   const prefixParts = folder.split("/").filter(Boolean).length;
-  const ids = new Set<string>();
+  const result = new Map<string, number>();
   for (const path of paths) {
     const parts = path.split("/").filter(Boolean);
     const documentId = parts[prefixParts];
-    if (documentId && generationFromFolderName(parts[prefixParts + 1] ?? "") !== null) {
-      ids.add(documentId);
+    const generation = generationFromFolderName(parts[prefixParts + 1] ?? "");
+    if (documentId && generation !== null) {
+      const current = result.get(documentId);
+      if (current === undefined || generation > current) {
+        result.set(documentId, generation);
+      }
     }
   }
-  return [...ids].sort();
+  return result;
 }
 
 export async function readCloudDocumentFile(
@@ -96,6 +123,13 @@ export async function readCloudDocumentFile(
 }
 
 const EMPTY_STATE_VECTOR = new Uint8Array([0, 0]);
+
+/**
+ * Minimum interval between sync operations (manual Sync Now and
+ * automatic pulls alike), protecting file backends from request
+ * storms and rate limits.
+ */
+export const SYNC_MIN_INTERVAL_MS = 60000;
 
 export function updateFileSortKey(path: string): [number, string] {
   const name = baseName(path);
@@ -133,7 +167,16 @@ export class DocumentContainer {
 
   private knownGeneration: number;
   private flushedStateVectors = new Map<string, Uint8Array>();
+  // Downloaded file bytes keyed by provider id then path, validated
+  // against listing ETags: unchanged .upd files and document.json
+  // are never re-downloaded on later pulls/syncs.
+  private fileCache = new Map<
+    string,
+    Map<string, { etag: string; bytes: Uint8Array }>
+  >();
   private flushErrors = new Map<string, string>();
+  private lastSyncAt = 0;
+  private lastPullAt = 0;
   private dirtyFlag = false;
   private lastFlushAt: string | null = null;
   private statusListeners = new Set<(status: SyncStatus) => void>();
@@ -278,9 +321,9 @@ export class DocumentContainer {
         await backend.onDocumentOpened(this);
       }
     }
-    if (this.fileProviders.length > 0) {
-      await this.pullFromFiles();
-    }
+    // No cloud pull on open: opening stays offline-fast (local
+    // persistence only). Cloud state arrives via explicit Sync Now
+    // (rate-limited) or change subscriptions.
     if (isNew && this.app.options.onNewDocument) {
       await this.app.options.onNewDocument(this);
     }
@@ -327,6 +370,11 @@ export class DocumentContainer {
   }
 
   async syncNow(): Promise<void> {
+    // Rate-limited to one sync per minute (pulls included) to
+    // protect file backends from request storms and rate limits.
+    const now = Date.now();
+    if (now - this.lastSyncAt < SYNC_MIN_INTERVAL_MS) return;
+    this.lastSyncAt = now;
     if (this.fileProviders.length > 0) {
       await this.pullFromFiles();
     }
@@ -360,6 +408,10 @@ export class DocumentContainer {
 
   async pullFromFiles(): Promise<void> {
     if (this.pulling) return this.pulling;
+    // Automatic/subscription pulls share the sync rate limit.
+    const now = Date.now();
+    if (now - this.lastPullAt < SYNC_MIN_INTERVAL_MS) return;
+    this.lastPullAt = now;
     this.pulling = (async () => {
       for (const provider of this.fileProviders) {
         await this.pullFromProvider(provider);
@@ -517,12 +569,20 @@ export class DocumentContainer {
       this.id,
     );
     if (discovery.highest === null) return;
-    const cloudFile = await readCloudDocumentFile(
-      provider,
+    const folder = generationFolder(
       this.app.appId,
       this.id,
       discovery.highest,
     );
+    const entries = await this.folderEntries(provider, folder);
+    const cloudFile =
+      (await this.cloudFileFromEntries(provider, entries)) ??
+      (await readCloudDocumentFile(
+        provider,
+        this.app.appId,
+        this.id,
+        discovery.highest,
+      ));
     if (cloudFile) {
       this.mergeCloudSyncKeys(cloudFile.syncKeys);
       if (cloudFile.name && cloudFile.name !== this.metadata.name) {
@@ -536,24 +596,21 @@ export class DocumentContainer {
       const snapshotDoc = await this.loadGenerationSnapshot(
         provider,
         discovery.highest,
+        entries,
       );
       const preMigrationVector = Y.encodeStateVector(snapshotDoc);
       await this.performRemoteMigration(snapshotDoc);
       this.flushedStateVectors.set(provider.id, preMigrationVector);
+      this.evictFileCache(provider, new Set(entries.map((e) => e.path)));
       return;
     }
-    const folder = generationFolder(
-      this.app.appId,
-      this.id,
-      discovery.highest,
-    );
-    const files = (await provider.list(folder))
-      .filter((path) => baseName(path).endsWith(".upd"))
-      .sort(compareUpdateFiles);
+    const files = entries
+      .filter((entry) => baseName(entry.path).endsWith(".upd"))
+      .sort((a, b) => compareUpdateFiles(a.path, b.path));
     if (files.length) {
       console.info(
         `[barrel-yjs-backend] Importing ${files.length} file(s) from ${folder}:`,
-        files,
+        files.map((entry) => entry.path),
       );
       // The flushed vector must describe only what the files contain,
       // not the whole local doc: the local doc may hold structs (for
@@ -563,6 +620,7 @@ export class DocumentContainer {
       const snapshot = await this.loadGenerationSnapshot(
         provider,
         discovery.highest,
+        entries,
       );
       const filesVector = Y.encodeStateVector(snapshot);
       Y.applyUpdate(
@@ -573,19 +631,101 @@ export class DocumentContainer {
       snapshot.destroy();
       this.flushedStateVectors.set(provider.id, filesVector);
     }
+    this.evictFileCache(provider, new Set(entries.map((e) => e.path)));
+  }
+
+  /**
+   * Listing for a folder; a missing folder reads as empty (Dropbox
+   * 409s on list_folder for nonexistent paths): otherwise the first
+   * flush for a new document can never write its first file.
+   */
+  private async folderEntries(
+    provider: FileStorageProvider,
+    folder: string,
+  ): Promise<FileListingEntry[]> {
+    try {
+      return await provider.listEntries(folder);
+    } catch (error) {
+      console.error(
+        `[barrel-yjs-backend] list failed for ${folder} (${provider.id}), treating as empty:`,
+        error,
+      );
+      return [];
+    }
+  }
+
+  /**
+   * Read a listed file, reusing previously downloaded bytes when
+   * the listing ETag still matches.
+   */
+  private async cachedRead(
+    provider: FileStorageProvider,
+    entry: FileListingEntry,
+  ): Promise<Uint8Array> {
+    let cache = this.fileCache.get(provider.id);
+    if (!cache) {
+      cache = new Map();
+      this.fileCache.set(provider.id, cache);
+    }
+    const cached = cache.get(entry.path);
+    if (entry.etag && cached && cached.etag === entry.etag) {
+      return new Uint8Array(cached.bytes);
+    }
+    const bytes = await provider.read(entry.path);
+    if (entry.etag) {
+      cache.set(entry.path, {
+        etag: entry.etag,
+        bytes: new Uint8Array(bytes),
+      });
+    }
+    return bytes;
+  }
+
+  private async cloudFileFromEntries(
+    provider: FileStorageProvider,
+    entries: FileListingEntry[],
+  ): Promise<CloudDocumentFile | null> {
+    const entry = entries.find(
+      (item) => baseName(item.path) === "document.json",
+    );
+    if (!entry) return null;
+    try {
+      return decodeCloudDocumentFile(
+        await this.cachedRead(provider, entry),
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  private evictFileCache(
+    provider: FileStorageProvider,
+    keepPaths: Set<string>,
+  ): void {
+    const cache = this.fileCache.get(provider.id);
+    if (!cache) return;
+    for (const key of [...cache.keys()]) {
+      if (!keepPaths.has(key)) cache.delete(key);
+    }
   }
 
   private async loadGenerationSnapshot(
     provider: FileStorageProvider,
     generation: number,
+    entries?: FileListingEntry[],
   ): Promise<Y.Doc> {
     const folder = generationFolder(this.app.appId, this.id, generation);
-    const files = (await provider.list(folder))
-      .filter((path) => baseName(path).endsWith(".upd"))
-      .sort(compareUpdateFiles);
+    const listed = entries ?? (await this.folderEntries(provider, folder));
+    const files = listed
+      .filter((entry) => baseName(entry.path).endsWith(".upd"))
+      .sort((a, b) => compareUpdateFiles(a.path, b.path));
     const snapshot = new Y.Doc();
-    for (const file of files) {
-      Y.applyUpdate(snapshot, await provider.read(file), "barrel-snapshot");
+    for (const entry of files) {
+      Y.applyUpdate(
+        snapshot,
+        await this.cachedRead(provider, entry),
+        "barrel-snapshot",
+      );
     }
     return snapshot;
   }
@@ -603,31 +743,27 @@ export class DocumentContainer {
     // A missing folder must read as empty (Dropbox 409s on
     // list_folder for nonexistent paths): otherwise the first flush
     // for a new document can never write its first file.
-    let allFiles: string[] = [];
-    try {
-      allFiles = await provider.list(folder);
-    } catch (error) {
-      console.error(
-        `[barrel-yjs-backend] list failed for ${folder} (${provider.id}), treating as empty:`,
-        error,
-      );
-    }
-    let files = allFiles.filter((path) =>
-      baseName(path).endsWith(".upd"),
-    );
-    files.sort(compareUpdateFiles);
+    const allEntries = await this.folderEntries(provider, folder);
+    const files = allEntries
+      .filter((entry) => baseName(entry.path).endsWith(".upd"))
+      .sort((a, b) => compareUpdateFiles(a.path, b.path));
 
     const alreadyFlushed = this.flushedStateVectors.get(provider.id);
     if (!alreadyFlushed && files.length > 0) {
       const tempDoc = await this.loadGenerationSnapshot(
         provider,
         this.generation,
+        allEntries,
       );
       const remoteVector = Y.encodeStateVector(tempDoc);
       const missing = Y.encodeStateAsUpdate(this.doc, remoteVector);
       Y.applyUpdate(tempDoc, Y.encodeStateAsUpdate(this.doc));
-      for (const file of files) {
-        Y.applyUpdate(this.doc, await provider.read(file), this.providerOrigin(provider));
+      for (const entry of files) {
+        Y.applyUpdate(
+          this.doc,
+          await this.cachedRead(provider, entry),
+          this.providerOrigin(provider),
+        );
       }
       tempDoc.destroy();
       if (!bytesEqual(Y.encodeStateVector(this.doc), remoteVector)) {
@@ -650,18 +786,22 @@ export class DocumentContainer {
     if (files.length > 128) {
       console.info(
         `[barrel-yjs-backend] Compact­ing ${files.length} files in ${folder}:`,
-        files,
+        files.map((entry) => entry.path),
       );
-      for (const file of files) {
-        Y.applyUpdate(this.doc, await provider.read(file), this.providerOrigin(provider));
+      for (const entry of files) {
+        Y.applyUpdate(
+          this.doc,
+          await this.cachedRead(provider, entry),
+          this.providerOrigin(provider),
+        );
       }
       const snapshotName = this.updateFileName(this.doc);
       await provider.put(
         `${folder}/${snapshotName}`,
         Y.encodeStateAsUpdate(this.doc),
       );
-      for (const file of files) {
-        await provider.delete(file);
+      for (const entry of files) {
+        await provider.delete(entry.path);
       }
       console.info(
         `[barrel-yjs-backend] Compaction exported ${snapshotName} and deleted ${files.length} imported file(s).`,
